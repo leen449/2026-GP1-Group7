@@ -121,7 +121,10 @@ app.*.symbols
 #firebase related
 serviceAccountKey.json
 weight
-#env related 
+ml_model/weights/*.pt
+ml_model/weights/*.pth
+README_WITH_CREDENTIALS.md
+#env related
 venv/
 __pycache__/
 *.pyc
