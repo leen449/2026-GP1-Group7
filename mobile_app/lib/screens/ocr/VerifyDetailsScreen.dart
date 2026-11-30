@@ -147,6 +147,19 @@ class _VerifyDetailsScreenState extends State<VerifyDetailsScreen> {
     return (value ?? '').trim().isEmpty ? 'يرجى إدخال طراز المركبة' : null;
   }
 
+  String _toEnglishDigits(String input) {
+    const arabicIndic = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+    const easternArabicIndic = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
+    const english = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+
+    for (int i = 0; i < english.length; i++) {
+      input = input
+          .replaceAll(arabicIndic[i], english[i])
+          .replaceAll(easternArabicIndic[i], english[i]);
+    }
+    return input;
+  }
+
   String? _validateYear(String? value) {
     // Required, between 1900 and next year
     final yearStr = (value ?? '').trim();
@@ -442,6 +455,20 @@ class _VerifyDetailsScreenState extends State<VerifyDetailsScreen> {
                                   FilteringTextInputFormatter.allow(
                                     RegExp(r'[ء-ي0-9٠-٩۰-۹\s]'),
                                   ),
+                                  TextInputFormatter.withFunction((
+                                    oldValue,
+                                    newValue,
+                                  ) {
+                                    final converted = _convertToArabicNumbers(
+                                      newValue.text,
+                                    );
+                                    return TextEditingValue(
+                                      text: converted,
+                                      selection: TextSelection.collapsed(
+                                        offset: converted.length,
+                                      ),
+                                    );
+                                  }),
                                 ],
                               ),
                               _buildField(
@@ -459,6 +486,22 @@ class _VerifyDetailsScreenState extends State<VerifyDetailsScreen> {
                                 _yearController,
                                 validator: _validateYear,
                                 keyboardType: TextInputType.number,
+                                inputFormatters: [
+                                  TextInputFormatter.withFunction((
+                                    oldValue,
+                                    newValue,
+                                  ) {
+                                    final converted = _toEnglishDigits(
+                                      newValue.text,
+                                    );
+                                    return TextEditingValue(
+                                      text: converted,
+                                      selection: TextSelection.collapsed(
+                                        offset: converted.length,
+                                      ),
+                                    );
+                                  }),
+                                ],
                               ),
                               _buildField(
                                 'اللون',
@@ -650,18 +693,6 @@ class _VerifyDetailsScreenState extends State<VerifyDetailsScreen> {
             keyboardType: keyboardType,
             inputFormatters: inputFormatters,
             validator: validator,
-            // Live Arabic-digit conversion. Error display/timing is now
-            // owned by Form (autovalidateMode.onUserInteraction).
-            onChanged: (val) {
-              final converted = _convertToArabicNumbers(val);
-              // If user typed English numbers → convert to Arabic instantly
-              if (val != converted) {
-                controller.value = TextEditingValue(
-                  text: converted,
-                  selection: TextSelection.collapsed(offset: converted.length),
-                );
-              }
-            },
             style: const TextStyle(fontSize: 15, color: Color(0xFF1A1A2E)),
             decoration: InputDecoration(
               errorMaxLines: 3,

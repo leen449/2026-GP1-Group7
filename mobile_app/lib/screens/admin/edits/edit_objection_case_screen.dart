@@ -311,6 +311,23 @@ class _ObjectionCaseEditScreenState extends State<ObjectionCaseEditScreen> {
                         : Image.network(
                             imageUrl,
                             fit: BoxFit.contain,
+                            gaplessPlayback: true,
+                            loadingBuilder: (context, child, progress) {
+                              if (progress == null) return child;
+                              return Container(
+                                color: const Color(0xFFEAF2FF),
+                                child: const Center(
+                                  child: SizedBox(
+                                    width: 24,
+                                    height: 24,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2.2,
+                                      color: primaryBlue,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
                             errorBuilder: (_, __, ___) {
                               return Container(
                                 color: const Color(0xFFEAF2FF),
