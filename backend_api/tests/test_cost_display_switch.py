@@ -1,16 +1,17 @@
 """
-backend_api/tests/test_cost_display_switch.py — unit tests for the cost rule v2
-DISPLAY SWITCH (integration step 1-2, part 2; see
-services/cost_v2/spec/DECISION_cost_rule_v2.md §7-8). Covers:
+backend_api/tests/test_cost_display_switch.py — unit tests for how displayCostSar/
+displayCostSource get resolved now that the FINAL cost rule (report Section 4.3.3,
+services/cost_final_rule.py) is the only live source — no env var, no runtime switch.
+Covers:
 
-  - _resolve_display_cost: both COST_DISPLAY_SOURCE values, and the v2-unavailable
-    fallback-to-v1 path.
+  - _resolve_display_final: the final-rule-available path, and the v1 fallback when
+    the final-rule computation itself failed/produced nothing for this case.
   - _recompute_display_cost_for_case: the shared helper admin-edit paths use to
-    recompute v2 + display from fresh Firestore state, including the v2-exception
-    fallback and old-case (no costItems) behaviour.
-  - _recalculate_admin_totals: confirms the display fields it writes follow the
-    switch, while estimatedCostSar/calibratedEstimatedCostSar keep being written
-    exactly as before (storage is unconditional; only DISPLAY follows the switch).
+    recompute the final rule + display from fresh Firestore state, including the
+    failure-fallback and old-case (no costItems) behaviour.
+  - _recalculate_admin_totals: confirms the display fields it writes come from the
+    final rule, while estimatedCostSar/calibratedEstimatedCostSar keep being written
+    exactly as before (storage is unconditional; only DISPLAY changed).
 
 No Firestore, no network, no model calls -- Firestore is faked with the minimal
 shape these functions actually read/write (collection/stream/to_dict/update), same
@@ -105,183 +106,133 @@ class _FakeCaseRef:
         self.updates.append(fields)
 
 
-# ---- _resolve_display_cost ---------------------------------------------------
+# ---- _resolve_display_final ---------------------------------------------------
 
-def test_resolve_display_cost_v2_active_and_available(monkeypatch):
-    monkeypatch.setattr(ces, "COST_DISPLAY_SOURCE", "v2")
-    fields = ces._resolve_display_cost(100.0, {"costV2Sar": 123.45})
-    assert fields == {"displayCostSar": 123.45, "displayCostSource": "v2"}
+def test_resolve_display_final_available():
+    fields = ces._resolve_display_final({"costFinalSar": 123.45}, v1_total=100.0)
+    assert fields == {"displayCostSar": 123.45, "displayCostSource": "final"}
 
 
-def test_resolve_display_cost_v2_active_but_unavailable_falls_back_to_v1(monkeypatch):
-    """Old case (no costV2 fields yet) or a v2 exception this turn -- both look
-    identical to this function: v2_fields has no costV2Sar."""
-    monkeypatch.setattr(ces, "COST_DISPLAY_SOURCE", "v2")
-    fields = ces._resolve_display_cost(100.0, {})
+def test_resolve_display_final_unavailable_falls_back_to_v1():
+    """Old case (no costFinal fields yet) or a final-rule exception this turn --
+    both look identical to this function: final_fields has no costFinalSar."""
+    fields = ces._resolve_display_final({}, v1_total=100.0)
     assert fields["displayCostSar"] == 100.0
     assert fields["displayCostSource"] == "v1"
     assert fields["displayCostFallbackReason"] == [
-        "cost_v2_unavailable_display_fallback_to_v1"
+        "cost_final_unavailable_display_fallback_to_v1"
     ]
-
-
-def test_resolve_display_cost_v1_active_ignores_v2_data_entirely(monkeypatch):
-    """COST_DISPLAY_SOURCE='v1' restores today's behaviour exactly -- even a
-    perfectly valid v2 result must not be shown, and this is NOT a fallback (it's
-    the configured default), so no fallback-reason key is added."""
-    monkeypatch.setattr(ces, "COST_DISPLAY_SOURCE", "v1")
-    fields = ces._resolve_display_cost(100.0, {"costV2Sar": 123.45})
-    assert fields == {"displayCostSar": 100.0, "displayCostSource": "v1"}
-    assert "displayCostFallbackReason" not in fields
-
-
-def test_cost_display_source_module_default_is_a_valid_value():
-    """Whatever the process environment set it to, the sanitized module constant
-    is always one of the two real values -- never an unrecognized string."""
-    assert ces.COST_DISPLAY_SOURCE in ("v1", "v2")
 
 
 # ---- _recompute_display_cost_for_case ----------------------------------------
 
-def test_recompute_display_cost_for_case_v2_success(monkeypatch):
-    monkeypatch.setattr(ces, "COST_DISPLAY_SOURCE", "v2")
+def test_recompute_display_cost_for_case_final_success():
+    # hours=5, lineCostSar=550.0 -> case_factor = 550.0 / (100 * 5) = 1.1, recovered
+    # by _case_factor_from_items from this already-priced v1 item.
     image1 = _FakeImageRef(
-        "img1", [_item(damageType="dent", part="fender", severity="moderate")]
+        "img1",
+        [_item(
+            damageType="dent", part="fender", severity="moderate",
+            hours=5, lineCostSar=550.0,
+        )],
     )
-    image_doc = _FakeImageDoc(image1)
     case_ref = _FakeCaseRef("case1", [image1])
-    # _recompute_display_cost_for_case reads case_ref.collection("images") itself,
-    # so image_doc above isn't passed in directly -- it's exercised via case_ref.
-    del image_doc
 
-    fields = ces._recompute_display_cost_for_case(case_ref, v1_total=999.0)
+    fields = ces._recompute_display_cost_for_case(case_ref, v1_total=550.0)
 
-    assert fields["displayCostSource"] == "v2"
-    assert fields["displayCostSar"] == fields["costV2Sar"]
-    assert fields["costV2Sar"] != 999.0  # proves it's really v2's number, not v1's
-    assert len(fields["costV2Lines"]) == 1
+    assert fields["displayCostSource"] == "final"
+    assert fields["displayCostSar"] == fields["costFinalSar"]
+    # "fender" prices off cost_v2's fender_merged row (6.25h), not v1's own fender
+    # row (5h) -- proves this is really the final rule's number, not v1's.
+    assert fields["costFinalSar"] == round(6.25 * 100 * 1.1, 2)
+    assert len(fields["costFinalLines"]) == 1
 
 
-def test_recompute_display_cost_for_case_excludes_removed_items(monkeypatch):
-    monkeypatch.setattr(ces, "COST_DISPLAY_SOURCE", "v2")
+def test_recompute_display_cost_for_case_excludes_removed_items():
     image1 = _FakeImageRef(
         "img1",
         [
-            _item(damageType="dent", part="fender", severity="moderate"),
+            _item(
+                damageType="dent", part="fender", severity="moderate",
+                hours=5, lineCostSar=500.0,
+            ),
             _item(
                 damageType="dent", part="hood", severity="severe",
-                removedByAdmin=True,
+                hours=5, lineCostSar=500.0, removedByAdmin=True,
             ),
         ],
     )
     case_ref = _FakeCaseRef("case1", [image1])
 
-    fields = ces._recompute_display_cost_for_case(case_ref, v1_total=999.0)
+    fields = ces._recompute_display_cost_for_case(case_ref, v1_total=500.0)
 
-    assert len(fields["costV2Lines"]) == 1
-    assert fields["costV2Lines"][0]["panel_id"].endswith("fender")
+    assert len(fields["costFinalLines"]) == 1
+    assert fields["costFinalLines"][0]["panel_id"].endswith("fender")
 
 
-def test_recompute_display_cost_for_case_v2_exception_falls_back_to_v1(monkeypatch):
-    """A v2 failure for this case (e.g. a bad detection the engine rejects) must
-    fall back to v1's total for THIS case, same contract _safe_cost_v2_shadow
+def test_recompute_display_cost_for_case_final_exception_falls_back_to_v1(monkeypatch):
+    """A final-rule failure for this case (e.g. a bad detection the engine rejects)
+    must fall back to v1's total for THIS case, same contract _safe_cost_final
     already guarantees -- this just confirms the recompute wrapper preserves it."""
-    monkeypatch.setattr(ces, "COST_DISPLAY_SOURCE", "v2")
 
     def _boom(*args, **kwargs):
-        raise RuntimeError("simulated v2 failure")
+        raise RuntimeError("simulated final-rule failure")
 
-    monkeypatch.setattr(ces, "_compute_cost_v2_shadow", _boom)
+    monkeypatch.setattr(ces, "_compute_cost_final", _boom)
     image1 = _FakeImageRef(
-        "img1", [_item(damageType="dent", part="fender", severity="moderate")]
+        "img1",
+        [_item(
+            damageType="dent", part="fender", severity="moderate",
+            hours=5, lineCostSar=350.0,
+        )],
     )
     case_ref = _FakeCaseRef("case1", [image1])
 
     fields = ces._recompute_display_cost_for_case(case_ref, v1_total=321.0)
 
-    assert fields == {
-        "displayCostSar": 321.0,
-        "displayCostSource": "v1",
-        "displayCostFallbackReason": ["cost_v2_unavailable_display_fallback_to_v1"],
-    }
+    assert fields["displayCostSar"] == 321.0
+    assert fields["displayCostSource"] == "v1"
+    assert fields["displayCostFallbackReason"] == [
+        "cost_final_unavailable_display_fallback_to_v1"
+    ]
 
 
-def test_recompute_display_cost_for_case_no_active_items_is_a_valid_zero(monkeypatch):
+def test_recompute_display_cost_for_case_no_active_items_is_a_valid_zero():
     """No images, or every item removedByAdmin, means zero detections go into the
-    v2 engine -- that's a legitimate v2 answer of 0 SAR (nothing left to charge
-    for), not a v2 failure, so this does NOT fall back to the v1 total. This is
-    distinct from an old (pre-v2) case: those simply never get this function
-    called with their real costItems in the first place."""
-    monkeypatch.setattr(ces, "COST_DISPLAY_SOURCE", "v2")
+    final-rule engine -- that's a legitimate answer of 0 SAR (nothing left to
+    charge for), not a failure, so this does NOT fall back to the v1 total."""
     case_ref = _FakeCaseRef("case_old", [])
 
     fields = ces._recompute_display_cost_for_case(case_ref, v1_total=50.0)
 
-    assert fields["displayCostSource"] == "v2"
+    assert fields["displayCostSource"] == "final"
     assert fields["displayCostSar"] == 0.0
-    assert fields["costV2Lines"] == []
+    assert fields["costFinalLines"] == []
 
 
-def test_recompute_display_cost_for_case_v1_mode_ignores_valid_v2(monkeypatch):
-    monkeypatch.setattr(ces, "COST_DISPLAY_SOURCE", "v1")
-    image1 = _FakeImageRef(
-        "img1", [_item(damageType="dent", part="fender", severity="moderate")]
-    )
-    case_ref = _FakeCaseRef("case1", [image1])
+# ---- _recalculate_admin_totals: display is the final rule, storage is v1 ------
 
-    fields = ces._recompute_display_cost_for_case(case_ref, v1_total=999.0)
-
-    assert fields["displayCostSar"] == 999.0
-    assert fields["displayCostSource"] == "v1"
-    # v2_fields are still computed and returned (so costV2* stay fresh in storage
-    # for whenever the switch flips back) -- only the DISPLAY ignores them.
-    assert fields["costV2Sar"] is not None
-    assert fields["costV2Sar"] != 999.0
-
-
-# ---- _recalculate_admin_totals: display follows the switch, storage doesn't --
-
-def test_recalculate_admin_totals_v2_mode(monkeypatch):
-    monkeypatch.setattr(ces, "COST_DISPLAY_SOURCE", "v2")
+def test_recalculate_admin_totals_display_is_final(monkeypatch):
     monkeypatch.setattr(ces, "calibrate_total", lambda x: x)
 
     image1 = _FakeImageRef(
         "img1",
-        [_item(damageType="dent", part="fender", severity="moderate", lineCostSar=350.0)],
+        [_item(
+            damageType="dent", part="fender", severity="moderate",
+            hours=5, lineCostSar=350.0,
+        )],
     )
     case_ref = _FakeCaseRef("case1", [image1])
 
     result = ces._recalculate_admin_totals(case_ref, image1)
 
     assert result["caseTotalSar"] == 350.0
-    assert result["displayCostSource"] == "v2"
-    assert result["displayCostSar"] != 350.0  # v2's own number, not the v1 sum
+    assert result["displayCostSource"] == "final"
+    assert result["displayCostSar"] != 350.0  # the final rule's own number, not v1's sum
 
     final_update = case_ref.updates[-1]
-    # Storage keeps writing the v1 numbers exactly as before the display switch
-    # existed -- only displayCostSar/displayCostSource are new.
+    # Storage keeps writing the v1 numbers exactly as before the final rule existed
+    # -- only displayCostSar/displayCostSource reflect it now.
     assert final_update["estimatedCostSar"] == 350.0
     assert "calibratedEstimatedCostSar" in final_update
-    assert final_update["displayCostSource"] == "v2"
-
-
-def test_recalculate_admin_totals_v1_mode(monkeypatch):
-    monkeypatch.setattr(ces, "COST_DISPLAY_SOURCE", "v1")
-    monkeypatch.setattr(ces, "calibrate_total", lambda x: x)
-
-    image1 = _FakeImageRef(
-        "img1",
-        [_item(damageType="dent", part="fender", severity="moderate", lineCostSar=500.0)],
-    )
-    case_ref = _FakeCaseRef("case1", [image1])
-
-    result = ces._recalculate_admin_totals(case_ref, image1)
-
-    assert result["caseTotalSar"] == 500.0
-    assert result["displayCostSource"] == "v1"
-    assert result["displayCostSar"] == 500.0
-
-    final_update = case_ref.updates[-1]
-    assert final_update["estimatedCostSar"] == 500.0
-    assert final_update["displayCostSar"] == 500.0
-    assert final_update["displayCostSource"] == "v1"
+    assert final_update["displayCostSource"] == "final"

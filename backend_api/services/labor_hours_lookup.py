@@ -43,15 +43,17 @@ SPECIAL HANDLING
     left/right mirror -> not costed (no estimator row) -> returns None.
 
 GENERIC fender/sill/roof: the part-seg model (exp04+) emits these as SIDELESS classes
-(no front/back or left/right). "fender"'s canonical row uses the sheet's FRONT fender
-values (5/5/7h, lamp 1h) — the sheet's rear quarter-panel values genuinely differ
-(7-8/5-6/25h) and the current model has no way to tell front from rear fender damage
-apart, so this is a known, separately-tracked gap (see the planned rear-quarter
-context-rule work), not an oversight. "sill" is symmetric in the sheet (right/left
-both 8/5/25h) so no such gap applies there. The original side-specific rows stay in
-UNMAPPED_PARTS, preserved for a future side-aware model (now also updated to the
-25-row sheet's values); get_unmapped_hours() remains available as a fallback for any
-part still unmapped.
+(no front/back or left/right). "fender"'s canonical row here uses the sheet's FRONT
+fender values (5/5/7h, lamp 1h) only, never averaged against the rear quarter-panel's
+very different values (7-8/5-6/25h) — a known gap in THIS lookup (get_hours()/LOOKUP),
+⚠️ OLD / SUPERSEDED FOR DISPLAY: services/cost_final_rule.py (report Section 4.3.3,
+the live formula) does not use get_hours("fender", ...) for pricing — it reuses
+services/cost_v2/tables.py's "fender_merged" row instead, which IS the front/rear-
+quarter average this module's own "fender" row is missing. "sill" is symmetric in the
+sheet (right/left both 8/5/25h) so no such gap applies there. The original side-specific
+rows stay in UNMAPPED_PARTS, preserved for a future side-aware model (now also updated
+to the 25-row sheet's values); get_unmapped_hours() remains available as a fallback for
+any part still unmapped.
 
 Storage mirrors the other factor services: real values in code as seed + fallback,
 overridable at config/laborHours in Firestore (no redeploy).

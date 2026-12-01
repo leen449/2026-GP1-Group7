@@ -140,14 +140,15 @@ def _part_from_panel_id(panel_id: str) -> str:
     return parts[1] if len(parts) >= 2 else str(panel_id or "")
 
 
-def _read_damage_items_from_v2(case_data: dict[str, Any]) -> list[DamageItem]:
+def _read_damage_items_from_lines(
+    lines: list, *, missing_detail: str,
+) -> list[DamageItem]:
     """
-    Cost rule v2 display path (2026-11-07, see
-    services/cost_v2/spec/DECISION_cost_rule_v2.md section 7-8): build the report's
-    damage rows from the case's own costV2Lines (already the final, priced lines --
-    no Firestore subcollection read needed, unlike the v1 path below).
+    Shared by the cost-v2 (OLD, legacy cases only) and cost-FINAL (live) display
+    paths: both store a case-level list of already-priced lines in exactly this
+    shape -- build the report's damage rows straight from it, no Firestore
+    subcollection read needed, unlike the v1 path below.
     """
-    lines = case_data.get("costV2Lines") or []
     damages: list[DamageItem] = []
 
     for line in lines:
@@ -179,15 +180,35 @@ def _read_damage_items_from_v2(case_data: dict[str, Any]) -> list[DamageItem]:
         )
 
     if not damages:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Cost rule v2 produced no priced line items for this case. "
-                "Resolve this administratively before generating the report."
-            ),
-        )
+        raise HTTPException(status_code=422, detail=missing_detail)
 
     return damages
+
+
+def _read_damage_items_from_v2(case_data: dict[str, Any]) -> list[DamageItem]:
+    """OLD / SUPERSEDED FOR DISPLAY -- only reached for a case that predates the
+    final cost rule and still has displayCostSource=='v2' stored from before. See
+    _read_damage_items_from_final() for the live path."""
+    return _read_damage_items_from_lines(
+        case_data.get("costV2Lines") or [],
+        missing_detail=(
+            "Cost rule v2 produced no priced line items for this case. "
+            "Resolve this administratively before generating the report."
+        ),
+    )
+
+
+def _read_damage_items_from_final(case_data: dict[str, Any]) -> list[DamageItem]:
+    """Cost rule FINAL display path (report Section 4.3.3, see
+    services/cost_final_rule.py): build the report's damage rows from the case's
+    own costFinalLines."""
+    return _read_damage_items_from_lines(
+        case_data.get("costFinalLines") or [],
+        missing_detail=(
+            "The final cost rule produced no priced line items for this case. "
+            "Resolve this administratively before generating the report."
+        ),
+    )
 
 
 def _vehicle_year(vehicle_data: dict[str, Any]) -> int:
@@ -458,20 +479,38 @@ def _build_report_input(
         ),
     )
 
-    # Cost rule v2 display switch (2026-11-07): a referral report never carries
-    # real cost figures regardless of displayCostSource, so it always takes the
-    # existing v1-shaped path (require_pricing=False already suppresses the
-    # rendered cost there) -- only a normal report can show the v2 breakdown.
-    use_v2 = (
-        not is_referral_report
-        and str(case_data.get("displayCostSource") or "").strip() == "v2"
-    )
+    # Display switch (see cost_estimation_services.py's _resolve_display_final): a
+    # referral report never carries real cost figures regardless of displayCostSource,
+    # so it always takes the existing v1-shaped path (require_pricing=False already
+    # suppresses the rendered cost there) -- only a normal report can show a
+    # final-rule/v2 breakdown.
+    display_source = str(case_data.get("displayCostSource") or "").strip()
+    use_final = not is_referral_report and display_source == "final"
+    # OLD / SUPERSEDED FOR DISPLAY -- only reached for a case that predates the final
+    # cost rule and still has "v2" stored in displayCostSource from before. New cases
+    # always get use_final above; this branch exists purely so those old cases keep
+    # rendering the same v2-shaped report they always did, instead of silently falling
+    # through to the v1 path below with a now-stale displayCostSar.
+    use_v2 = not is_referral_report and display_source == "v2"
 
-    if use_v2:
-        # The v1 cost-snapshot integrity gate still applies: v2 is computed FROM
-        # these same costItems (see _compute_cost_v2_shadow), so an incomplete/
-        # incoherent v1 snapshot is just as disqualifying for a v2-displayed
-        # report as it already is for a v1-displayed one.
+    if use_final:
+        # The v1 cost-snapshot integrity gate still applies: the final rule is
+        # computed FROM these same costItems (see _compute_cost_final), so an
+        # incomplete/incoherent v1 snapshot is just as disqualifying here.
+        if not is_referral_report:
+            _assert_current_cost_snapshot(case_reference, case_data)
+        damages = _read_damage_items_from_final(case_data)
+        display_total = case_data.get("displayCostSar")
+        total_override = float(display_total) if isinstance(display_total, (int, float)) else None
+        cost_config = case_data.get("costFinalConfig") or {}
+        cost_kwargs = dict(
+            total_cost_sar_override=total_override,
+            cost_source="final",
+            cost_rule_version=cost_config.get("rule_version"),
+            cost_table=cost_config.get("table"),
+            cost_rate_sar=cost_config.get("rate"),
+        )
+    elif use_v2:
         if not is_referral_report:
             _assert_current_cost_snapshot(case_reference, case_data)
         damages = _read_damage_items_from_v2(case_data)

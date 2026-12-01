@@ -1,4 +1,9 @@
 """
+Hours table (A_100) still reused, unchanged, by services/cost_final_rule.py (the live
+formula since 2026-12, report Section 4.3.3) — it is correct. SEV_F below is NOT reused
+by that module (the final rule has no severity factor); engine.py, which does use it,
+is itself OLD/SUPERSEDED FOR DISPLAY — see engine.py's docstring.
+
 backend_api/services/cost_v2/tables.py — versioned hours/rate config for cost rule v2.
 
 STANDALONE / OFFLINE ONLY (see spec/DECISION_cost_rule_v2.md). Not imported by

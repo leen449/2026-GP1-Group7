@@ -239,10 +239,14 @@ class _CaseDetailsScreenState extends State<CaseDetailsScreen> {
     if (totalRaw is! num) {
       return const SizedBox.shrink();
     }
-    final bool isV2 =
-        displayRaw is num && caseData['displayCostSource'] == 'v2';
-    final List<dynamic> v2Lines =
-        isV2 ? ((caseData['costV2Lines'] as List?) ?? const []) : const [];
+    final String costSource = caseData['displayCostSource'] as String? ?? '';
+    final bool isFinal = displayRaw is num && costSource == 'final';
+    final bool isV2 = displayRaw is num && costSource == 'v2';
+    final List<dynamic> breakdownLines = isFinal
+        ? ((caseData['costFinalLines'] as List?) ?? const [])
+        : isV2
+            ? ((caseData['costV2Lines'] as List?) ?? const [])
+            : const [];
 
     final costConfidence =
         (caseData['costConfidence'] as Map<String, dynamic>?) ?? {};
@@ -299,18 +303,20 @@ class _CaseDetailsScreenState extends State<CaseDetailsScreen> {
           ),
         ),
         const SizedBox(height: 8),
-        if (isV2)
-          ..._costV2LineTiles(v2Lines)
+        if (isFinal || isV2)
+          ..._costV2LineTiles(breakdownLines)
         else
           _costLineItemsList(),
       ],
     );
   }
 
-  // v2's lines are a CASE-level breakdown already collapsed by panel across
-  // all images (cost_v2's aggregation="one_panel"), unlike the v1 per-image
-  // costItems stream below -- so these render directly from the case
-  // document, no per-image subscription needed.
+  // Both costFinalLines ('final', report Section 4.3.3, the live formula) and
+  // costV2Lines ('v2', OLD, only on cases that predate it) are a CASE-level
+  // breakdown already collapsed by panel across all images, unlike the v1
+  // per-image costItems stream below -- so these render directly from the
+  // case document, no per-image subscription needed. Same line shape either
+  // way (panel_id/damage/damages/severity/line_sar), so one tile works for both.
   List<Widget> _costV2LineTiles(List<dynamic> lines) {
     if (lines.isEmpty) return const [];
 

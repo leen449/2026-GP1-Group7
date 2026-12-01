@@ -7,8 +7,18 @@ segmentation on the same images, associates damage->part(s), looks up labor hour
 writes the itemized cost + a plain-language list of admin-review reasons back onto the
 case (no numeric confidence score — see confidence_service.py).
 
-Cost model:
-    per line:   hours x 165 x F_severity(image severity) x F_vehicle x F_paint
+⚠️ OLD / SUPERSEDED FOR DISPLAY — the formula below (build_line_items, this module's
+   own per-detection lines) bills every distinct damage detection on a part as its own
+   line (never collapses to "highest-hour damage per part") and never averages the
+   generic "fender" class against rear-quarter-panel hours. displayCostSar/
+   displayCostSource now ALWAYS come from services/cost_final_rule.py (Section 4.3.3 of
+   the report) instead — see _resolve_display_final() near the bottom of this file. This
+   module's own costItems/estimatedCostSar/calibratedEstimatedCostSar are kept, computed,
+   and correct on their own terms — still the admin's editing surface and the fallback
+   for cases that predate the final rule — just no longer what is DISPLAYED.
+
+Cost model (OLD, v1 — see above):
+    per line:   hours x 100 x F_vehicle x F_paint   (severity factor removed 2026-11)
     per image:  sum(line costs)
     case total: sum(images)
     admin review: needed whenever any technical or heuristic reason applies; the
@@ -39,18 +49,19 @@ from services.paint_factor_services import get_paint_factor
 from services.confidence_service import assess_confidence
 from services.vehicle_valuation_services import get_vehicle_value
 from services.confidence_signals import detect_airbag, parse_zone
-from services.damage_mask_service import segment_damages
 from services.cost_calibration import calibrate_total
-# Live severity path: mask-based fusion (production, validated on the 31 real photos --
-# see services/severity_fusion_mask.py's docstring). The box-based services.severity_fusion
-# stays in the repo but is no longer imported here.
-from services.severity_fusion_mask import fused_image_severity
-# Cost rule v2 -- SHADOW MODE ONLY (approved 2026-11-07 with the exp04 part model, see
-# services/cost_v2/spec/DECISION_cost_rule_v2.md, section 7-8). Imported, not duplicated -- see
-# _v2_detection_from_item()/_compute_cost_v2_shadow() below for the only new logic.
+# Severity path: plain ordinal ResNet model only (services/severity_service.py).
+# No mask-based fusion and no damage-segmentation model are used here.
+# Cost rule v2 -- OLD / SUPERSEDED FOR DISPLAY (see cost_final_rule.py and
+# _resolve_display_final() below). Kept computing costV2Sar/costV2Lines for audit —
+# just no longer what displayCostSar resolves to. See services/cost_v2/spec/
+# DECISION_cost_rule_v2.md, section 7-8, for its own history.
 from services.cost_v2.engine import estimate as cost_v2_estimate, CostV2Error
 from services.cost_v2.run_offline import map_detection as cost_v2_map_detection, MappingError as CostV2MappingError
 from services.cost_v2.tables import VERSION as COST_V2_VERSION
+# Cost rule FINAL -- Section 4.3.3 of the report. This is the live formula; see
+# cost_final_rule.py's module docstring for the full rule and why v1/v2 are superseded.
+from services.cost_final_rule import estimate as cost_final_estimate, CostFinalError
 
 # Rate updated to 100 SAR/hr alongside the 2026-11 labor-hours table revision (the
 # 25-row Tagdeer sheet) -- see labor_hours_lookup.py. Severity factor removed from
@@ -221,6 +232,13 @@ def build_line_items(
     severity: str = None, damages=None,
 ):
     """
+    ⚠️ OLD / SUPERSEDED FOR DISPLAY — see services/cost_final_rule.py. This bills every
+    distinct damage detection on a part as its own line (one dent line + one scratch
+    line for the same bumper, not "highest-hour wins"), and get_hours()'s generic
+    "fender" row never averages against rear-quarter-panel hours. Still correct and
+    needed as-is: it's what the admin edits, and the fallback total if the final rule
+    ever fails for a case (see _resolve_display_final).
+
     Pure: CostLines -> cost line-item dicts + total SAR for this image. No
     Firestore I/O — the caller writes items to costItems and accumulates
     reviewReasons.
@@ -718,55 +736,16 @@ def _stage_image(img_doc, wheel_position_hint, f_veh, f_paint, bucket, review_re
                     _append_reason(review_reasons, flag)
             return stage
 
-        # [NEW] Mask-based severity fusion (services/severity_fusion_mask.py, production):
-        # raise the full-image ResNet grade to the worse of itself and a geometry signal
-        # -- damage-segmentation MASK area over associated-part mask area -- whenever a
-        # panel/glass damage was linked to a part. This is a SEPARATE, parallel pass: the
-        # damage-seg model (services/damage_mask_service.py) runs on the same downloaded
-        # image purely to get masks, and its own instances are associated to the SAME
-        # `parts` via the SAME, unchanged associate() (IOA_THRESHOLD=0.40) used for cost
-        # above -- it does not touch `damages`/`lines`/billing in any way. tire/lamp
-        # damage_class lines and unassigned lines carry no part_mask_area, so they are
-        # naturally excluded, same as before. Picks, per distinct seg damage, only the
-        # single best-IoA/containment line (ln.ioa), same "best part for that damage"
-        # rule as before.
-        raw_sev = sev  # the stored ResNet-only label, before fusion -- kept for audit below
-        ordinal = img.get("ordinalProbabilities") or {}
-        p_ge_moderate = ordinal.get("greaterThanMinor")
-        p_ge_severe = ordinal.get("greaterThanModerate")
-        if p_ge_moderate is not None and p_ge_severe is not None:
-            seg_damages = segment_damages(temp_path)
-            seg_lines = associate(seg_damages, parts, (H, W)) if seg_damages else []
-
-            best_by_seg_damage = {}
-            for ln in seg_lines:
-                if ln.part_mask_area is None:
-                    continue
-                current = best_by_seg_damage.get(ln.damage_index)
-                if current is None or ln.ioa > current.ioa:
-                    best_by_seg_damage[ln.damage_index] = ln
-
-            fusion_damages = [
-                (int(seg_damages[ln.damage_index]["mask"].sum()), ln.part_mask_area)
-                for ln in best_by_seg_damage.values()
-            ]
-            sev = fused_image_severity(p_ge_moderate, p_ge_severe, fusion_damages)
-
         # Severity factor removed from the cost formula (2026-11 supervisor decision).
-        # `sev` is still computed above (mask-fusion) and passed through for display/
-        # report purposes -- it just no longer scales the line cost.
+        # `sev` is the plain ordinal ResNet severity (services/severity_service.py),
+        # passed through for display/report purposes -- it just no longer scales the
+        # line cost.
         built = build_line_items(
             lines, f_veh * f_paint, severity=sev, damages=damages,
         )
         stage["items"] = built["items"]
         stage["update"]["estimatedLaborCostSar"] = round(built["cost_sar"], 2)
-        # [NEW] The fused value becomes the image's authoritative severity -- the
-        # same field the mobile/admin views and report already read -- not just an
-        # internal pricing input. The original ResNet-only label is preserved
-        # alongside it (never overwritten elsewhere) so the fusion's effect stays
-        # auditable instead of silently replacing what the model actually said.
         stage["update"]["severity"] = sev
-        stage["update"]["resnetSeverity"] = raw_sev
         for item in built["items"]:
             for flag in item["flags"]:
                 _append_reason(review_reasons, flag)
@@ -1428,8 +1407,10 @@ def _compute_cost_v2_shadow(all_items_by_image, case_id: str) -> dict:
 
 
 def _safe_cost_v2_shadow(all_items_by_image, case_id: str) -> dict:
-    """Never raises -- a v2 failure must never break the existing cost (shadow-mode
-    contract). Returns {} on failure so case_update.update(...) is a no-op that turn."""
+    """OLD / SUPERSEDED FOR DISPLAY -- see _safe_cost_final() below, which is what
+    displayCostSar now comes from. Kept computing costV2* for audit only. Never
+    raises -- a v2 failure must never break the existing cost (shadow-mode contract).
+    Returns {} on failure so case_update.update(...) is a no-op that turn."""
     try:
         return _compute_cost_v2_shadow(all_items_by_image, case_id)
     except Exception as v2_err:
@@ -1438,39 +1419,119 @@ def _safe_cost_v2_shadow(all_items_by_image, case_id: str) -> dict:
 
 
 # ---------------------------------------------------------------------------------------
-# Display switch (integration step 2; approved 2026-11-07, see DECISION_cost_rule_v2.md
-# section 7-8). ONE config value controls what estimatedCostSar-reading screens show --
-# default "v2"; set env COST_DISPLAY_SOURCE=v1 to restore today's behaviour exactly, no
-# code change needed. Does NOT rename/delete estimatedCostSar/calibratedEstimatedCostSar
-# -- both stay stored and correct; this only decides which number is surfaced as
-# displayCostSar/displayCostSource, the two NEW fields every display reader should use
-# (falling back to estimatedCostSar for old cases that predate this field).
-COST_DISPLAY_SOURCE = os.environ.get("COST_DISPLAY_SOURCE", "v2").strip().lower()
-if COST_DISPLAY_SOURCE not in ("v1", "v2"):
-    COST_DISPLAY_SOURCE = "v2"
+# Cost rule FINAL -- Section 4.3.3 of the report (see cost_final_rule.py for the full
+# rule and the v1/v2 comparison that led to it). This is the ONLY source for
+# displayCostSar/displayCostSource now -- no env var, no runtime switch; the decision is
+# made in code, not configuration.
 
+def _final_detection_from_item(item: dict, case_id: str, image_id: str, detection_index: int):
+    """One v1 costItem dict -> (cost_final detection dict {panel_id, table_key, damage,
+    severity?}, warning or None). Reuses _v2_detection_from_item()/cost_v2_map_detection()
+    unchanged for table_key resolution, the glass identity-vs-hours split, and panel_id
+    for ordinary panel damage -- none of that was wrong, only engine.py's pricing formula
+    was (see cost_final_rule.py).
 
-def _resolve_display_cost(v1_total: float, v2_fields: dict) -> dict:
+    One deliberate override: Section 4.3.3 rule 3 requires lamp/tire to NEVER be grouped,
+    even two of them in the same photo. map_detection()'s own fallback identity for a
+    damage with no overlapping part is PER-IMAGE ("{case_id}:{table_key}:{image_id}"),
+    which would wrongly collapse two such lamps/tires in one image into one priced line.
+    Lamp/tire costItems always arrive with no part identity (see
+    _V1_SOURCE_HAS_NO_PART_IDENTITY above), so this always applies to them; giving each
+    detection its own index makes every lamp/tire its own line, matching the spec exactly.
     """
-    v1_total: the already-computed, unaffected v1 case total (estimatedCostSar).
-    v2_fields: whatever _safe_cost_v2_shadow returned for this case (possibly {}).
+    raw, hours_table_key_override = _v2_detection_from_item(item, case_id, image_id)
+    detection, warning = cost_v2_map_detection(raw)
+    if hours_table_key_override:
+        detection["table_key"] = hours_table_key_override
+    if detection["damage"] in ("lamp", "tire") and raw["part_label"] is None:
+        detection["panel_id"] = (
+            f"{case_id}:{detection['table_key']}:{image_id}:{detection_index}"
+        )
+        warning = None  # this per-detection identity IS correct here, not a fallback
+    return detection, warning
 
-    Returns {displayCostSar, displayCostSource, ...} to merge into the same update
-    as v1's fields. Falls back to v1 whenever COST_DISPLAY_SOURCE="v1", OR v2 is the
-    configured source but failed/produced nothing for this specific case -- a v2
-    failure must never leave displayCostSar missing or wrong (shadow-mode contract).
+
+def _compute_cost_final(all_items_by_image, case_id: str, case_factor: float) -> dict:
     """
-    if COST_DISPLAY_SOURCE == "v2" and v2_fields.get("costV2Sar") is not None:
-        return {"displayCostSar": v2_fields["costV2Sar"], "displayCostSource": "v2"}
+    all_items_by_image: list of (image_id, items) pairs -- the same per-image costItem
+    dicts build_line_items() already produces, so the same physical panel seen across
+    two images of one case still collapses to one line (panel_id is case-wide).
+    case_factor: F_vehicle x F_paint for this case (see _case_factor_from_items()).
 
-    fallback_warning = []
-    if COST_DISPLAY_SOURCE == "v2":
-        fallback_warning = ["cost_v2_unavailable_display_fallback_to_v1"]
+    Returns the costFinal* field dict. Raises on failure -- the caller
+    (_safe_cost_final) is responsible for the try/except contract.
+    """
+    raw_detections = []
+    warnings = []
+    detection_index = 0
+
+    for image_id, items in all_items_by_image:
+        for item in items:
+            detection, warning = _final_detection_from_item(
+                item, case_id, image_id, detection_index,
+            )
+            detection_index += 1
+            if warning:
+                warnings.append(warning)
+            raw_detections.append(detection)
+
+    result = cost_final_estimate(raw_detections, case_factor=case_factor)
+
+    return {
+        "costFinalSar": result["cost_sar"],
+        "costFinalLines": result["lines"],
+        "costFinalHours": result["hours"],
+        "costFinalConfig": {
+            "rule_version": "cost_rule_final-2026-12 (report Section 4.3.3)",
+            "table": "A_100",
+            "rate": result["rate"],
+            "case_factor": result["case_factor"],
+            "part_model": "exp04",
+        },
+        "costFinalWarnings": warnings,
+    }
+
+
+def _safe_cost_final(all_items_by_image, case_id: str, case_factor: float) -> dict:
+    """Never raises -- a failure here must never break the existing v1 cost. Returns
+    {} on failure so case_update.update(...) is a no-op that turn, and
+    _resolve_display_final() falls back to the v1 total."""
+    try:
+        return _compute_cost_final(all_items_by_image, case_id, case_factor)
+    except Exception as final_err:
+        print(f"⚠️ final cost rule computation failed for case {case_id}: {final_err}")
+        return {}
+
+
+def _case_factor_from_items(all_items_by_image) -> float:
+    """F_vehicle x F_paint for this case, recovered from any already-priced v1 item --
+    every item in one case shares the same vehicle/paint, and lineCostSar is already
+    `hours x RATE_SAR x case_factor` (see build_line_items()), so this is exact up to
+    the original 2-decimal rounding. Used by admin-edit paths, which don't otherwise
+    have the vehicle value/paint category in scope -- avoids a second Firestore read."""
+    for _, items in all_items_by_image:
+        for item in items:
+            hours = item.get("hours")
+            line_cost = item.get("lineCostSar")
+            if hours and line_cost is not None:
+                return line_cost / (RATE_SAR * hours)
+    return 1.0  # no priced items yet (e.g. a case with only unassigned damage)
+
+
+def _resolve_display_final(final_fields: dict, v1_total: float) -> dict:
+    """
+    final_fields: whatever _safe_cost_final returned for this case (possibly {}).
+    v1_total: the already-computed, unaffected v1 case total (estimatedCostSar) --
+    used ONLY as a last-resort fallback if the final-rule computation itself failed
+    for this case, so displayCostSar is never missing.
+    """
+    if final_fields.get("costFinalSar") is not None:
+        return {"displayCostSar": final_fields["costFinalSar"], "displayCostSource": "final"}
 
     return {
         "displayCostSar": v1_total,
         "displayCostSource": "v1",
-        **({"displayCostFallbackReason": fallback_warning} if fallback_warning else {}),
+        "displayCostFallbackReason": ["cost_final_unavailable_display_fallback_to_v1"],
     }
 
 
@@ -1478,12 +1539,15 @@ def _recompute_display_cost_for_case(case_ref, v1_total: float) -> dict:
     """
     Used by admin-edit paths (add/update/delete_admin_damage) where the case's
     costItems just changed: v1_total is the caller's already-correct, freshly
-    recomputed v1 total (unchanged math); this re-derives v2 from the CURRENT
-    (post-edit) non-removed costItems across every image, using the exact same
+    recomputed v1 total (unchanged math); this re-derives the final-rule cost from the
+    CURRENT (post-edit) non-removed costItems across every image, using the exact same
     adapter process_cost_estimation uses, then resolves display the same way.
 
-    Returns the costV2*/displayCostSar/displayCostSource fields to merge into the
-    same case_ref.update(...) the caller already does -- never raises.
+    Also recomputes the OLD cost_v2 shadow fields alongside it (audit only, unused for
+    display) so they never go stale relative to the current costItems either.
+
+    Returns the costFinal*/costV2*/displayCostSar/displayCostSource fields to merge
+    into the same case_ref.update(...) the caller already does -- never raises.
     """
     all_items_by_image = []
     for image_doc in case_ref.collection("images").stream():
@@ -1494,9 +1558,11 @@ def _recompute_display_cost_for_case(case_ref, v1_total: float) -> dict:
         ]
         all_items_by_image.append((image_doc.id, items))
 
+    case_factor = _case_factor_from_items(all_items_by_image)
     v2_fields = _safe_cost_v2_shadow(all_items_by_image, case_ref.id)
-    display_fields = _resolve_display_cost(v1_total, v2_fields)
-    return {**v2_fields, **display_fields}
+    final_fields = _safe_cost_final(all_items_by_image, case_ref.id, case_factor)
+    display_fields = _resolve_display_final(final_fields, v1_total)
+    return {**v2_fields, **final_fields, **display_fields}
 
 
 async def process_cost_estimation(case_id: str) -> dict:
@@ -1638,12 +1704,12 @@ async def process_cost_estimation(case_id: str) -> dict:
             "overallSeverity": overall_severity,
             # RETIRED from display 2026-11-07 (supervisor decision, see
             # services/cost_v2/spec/DECISION_cost_rule_v2.md section 7-8): calibration
-            # is superseded by cost rule v2, not re-enabled. estimatedCostSar stays the
-            # raw v1 rule-engine total -- unchanged, still computed and stored exactly
-            # as before -- and calibratedEstimatedCostSar below is still computed/stored
-            # too (nothing here is deleted), but neither is what any screen should show
-            # once COST_DISPLAY_SOURCE="v2": that's displayCostSar/displayCostSource,
-            # resolved below after the v2 shadow computation.
+            # is superseded by the final cost rule (Section 4.3.3), not re-enabled.
+            # estimatedCostSar stays the raw v1 rule-engine total -- unchanged, still
+            # computed and stored exactly as before -- and calibratedEstimatedCostSar
+            # below is still computed/stored too (nothing here is deleted), but neither
+            # is what any screen should show: that's displayCostSar/displayCostSource,
+            # resolved below from the final-rule computation.
             "estimatedCostSar": total,
             "calibratedEstimatedCostSar": calibrated_total,
             "costFactors": {"paint": f_paint, "vehicle": f_veh, "rateSar": RATE_SAR},
@@ -1653,19 +1719,21 @@ async def process_cost_estimation(case_id: str) -> dict:
             "costEstimateComplete": not incomplete,
         }
 
-        # Cost rule v2 -- SHADOW MODE (step 1). Adds costV2* fields alongside the
-        # existing ones above; never overwrites them. See _safe_cost_v2_shadow()'s
-        # docstring for the try/except contract.
+        # OLD / SUPERSEDED FOR DISPLAY -- cost rule v2 shadow computation, kept for
+        # audit only. See _safe_cost_v2_shadow()'s docstring for the try/except contract.
         all_items_by_image = [
             (image_id, staged_images[image_id]["items"]) for image_id in claimed_image_ids
         ]
         v2_fields = _safe_cost_v2_shadow(all_items_by_image, case_id)
         case_update.update(v2_fields)
 
-        # Display switch (step 2). displayCostSar/displayCostSource are the ONLY new
-        # fields any screen should read going forward -- estimatedCostSar above is
-        # untouched and keeps being computed exactly as before.
-        case_update.update(_resolve_display_cost(total, v2_fields))
+        # Cost rule FINAL (Section 4.3.3) -- the live formula. displayCostSar/
+        # displayCostSource are the ONLY fields any screen should read going forward --
+        # estimatedCostSar above is untouched and keeps being computed exactly as before.
+        case_factor = f_veh * f_paint
+        final_fields = _safe_cost_final(all_items_by_image, case_id, case_factor)
+        case_update.update(final_fields)
+        case_update.update(_resolve_display_final(final_fields, total))
 
         revision = _finalize_cost_snapshot(
             db,

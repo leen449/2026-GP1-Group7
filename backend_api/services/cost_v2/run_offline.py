@@ -1,4 +1,11 @@
 """
+NOTE: map_detection() below (table_key resolution, panel_id identity, the glass/lamp/
+tire handling) is still reused, unchanged, by cost_estimation_services.py's
+_final_detection_from_item() for the live final cost rule (services/cost_final_rule.py,
+report Section 4.3.3) — none of that was wrong. Only this file's own run()/engine.estimate()
+pricing path (severity factor, no vehicle/paint factor) is OLD/SUPERSEDED FOR DISPLAY;
+see engine.py's docstring.
+
 backend_api/services/cost_v2/run_offline.py — offline runner for cost rule v2.
 
 STANDALONE / OFFLINE. Reads a JSON file of per-detection pipeline outputs (one entry per

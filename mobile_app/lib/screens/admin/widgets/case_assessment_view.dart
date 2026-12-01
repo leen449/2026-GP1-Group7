@@ -398,9 +398,13 @@ class CaseAssessmentView extends StatelessWidget {
           if (severityLabel.isNotEmpty) severityLabel,
         ].join(' — ');
 
-        final bool isV2Display =
+        // 'final' (report Section 4.3.3, the live formula) or 'v2' (OLD, only on
+        // cases that predate it) both show a case-level breakdown instead of the
+        // per-image costItems list below.
+        final bool isBreakdownDisplay =
             caseData['displayCostSar'] is num &&
-            caseData['displayCostSource'] == 'v2';
+            (caseData['displayCostSource'] == 'final' ||
+                caseData['displayCostSource'] == 'v2');
 
         return _sectionCard(
           title: 'نتائج تحليل الأضرار',
@@ -412,7 +416,7 @@ class CaseAssessmentView extends StatelessWidget {
                 context,
                 entry.value,
                 entry.key + 1,
-                isV2Display,
+                isBreakdownDisplay,
               ),
             ),
           ],
@@ -425,7 +429,7 @@ class CaseAssessmentView extends StatelessWidget {
     BuildContext context,
     QueryDocumentSnapshot imageDoc,
     int imageNumber,
-    bool isV2Display,
+    bool isBreakdownDisplay,
   ) {
     final item = imageDoc.data() as Map<String, dynamic>;
     final String imageId = imageDoc.id;
@@ -596,9 +600,9 @@ class CaseAssessmentView extends StatelessWidget {
             // type) is still accurate under either pricing scheme, so it's
             // still shown.
             _mutedCaption(
-              isV2Display ? 'الأجزاء المتضررة' : 'الأجزاء المتضررة والتكلفة',
+              isBreakdownDisplay ? 'الأجزاء المتضررة' : 'الأجزاء المتضررة والتكلفة',
             ),
-            _costItemsList(imageDoc.reference, showCost: !isV2Display),
+            _costItemsList(imageDoc.reference, showCost: !isBreakdownDisplay),
             const SizedBox(height: 4),
           ],
         ],
@@ -857,14 +861,14 @@ class CaseAssessmentView extends StatelessWidget {
 
   // ── Section 6: estimated cost total ──────────────────────────────────────
   //
-  // displayCostSar/displayCostSource (cost rule v2 display switch, see
-  // backend_api/services/cost_v2/spec/DECISION_cost_rule_v2.md §7-8) are what
-  // this card shows; cases predating the switch have neither field, so this
-  // falls back to the old estimatedCostSar field and renders exactly as
-  // before. costV2Lines (when displayCostSource=='v2') is a CASE-level
-  // breakdown already collapsed by panel across all images (cost_v2's
-  // aggregation="one_panel") -- it is not image-scoped like the v1 costItems
-  // list above, so it is shown once here rather than per image.
+  // displayCostSar/displayCostSource are what this card shows; cases predating
+  // either display switch have neither field, so this falls back to the old
+  // estimatedCostSar field and renders exactly as before. The line breakdown
+  // ('final' -> costFinalLines, report Section 4.3.3, the live formula; 'v2'
+  // -> costV2Lines, OLD, only on cases that predate the final rule) is a
+  // CASE-level breakdown already collapsed by panel across all images -- it
+  // is not image-scoped like the v1 costItems list above, so it is shown once
+  // here rather than per image.
 
   Widget _costTotalCard(Map<String, dynamic> caseData) {
     final dynamic displayRaw = caseData['displayCostSar'];
@@ -874,19 +878,23 @@ class CaseAssessmentView extends StatelessWidget {
     if (totalRaw is! num) {
       return const SizedBox.shrink();
     }
-    final bool isV2 =
-        displayRaw is num && caseData['displayCostSource'] == 'v2';
-    final List<dynamic> v2Lines =
-        isV2 ? ((caseData['costV2Lines'] as List?) ?? const []) : const [];
+    final String source = caseData['displayCostSource'] as String? ?? '';
+    final bool isFinal = displayRaw is num && source == 'final';
+    final bool isV2 = displayRaw is num && source == 'v2';
+    final List<dynamic> breakdownLines = isFinal
+        ? ((caseData['costFinalLines'] as List?) ?? const [])
+        : isV2
+            ? ((caseData['costV2Lines'] as List?) ?? const [])
+            : const [];
 
     return _sectionCard(
       title: 'التكلفة التقديرية',
       subtitle: '$totalRaw ريال',
       children: [
         _infoBox('الإجمالي التقديري', '$totalRaw ريال'),
-        if (isV2 && v2Lines.isNotEmpty) ...[
+        if ((isFinal || isV2) && breakdownLines.isNotEmpty) ...[
           _mutedCaption('تفصيل التكلفة'),
-          ...v2Lines.map(
+          ...breakdownLines.map(
             (l) => _costV2LineTile(l as Map<String, dynamic>),
           ),
         ],

@@ -1,4 +1,12 @@
 """
+⚠️ OLD / SUPERSEDED FOR DISPLAY — see services/cost_final_rule.py (report Section
+4.3.3), the live formula since 2026-12. This module gets the one-line-per-panel rule
+and the shared-class hours averaging right, but applies a severity factor the final
+rule forbids and has no vehicle/paint factor at all. Kept computing (costV2Sar/
+costV2Lines, cost_estimation_services.py's _safe_cost_v2_shadow) for audit only —
+tables.py and run_offline.py's identity mapping are still reused, unchanged, by
+cost_final_rule.py, since neither of those two pieces was wrong.
+
 backend_api/services/cost_v2/engine.py — CrashLens cost rule v2 (STANDALONE, OFFLINE).
 
 Pure function: no Firestore, no network, no model calls. Must match
